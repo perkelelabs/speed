@@ -1,8 +1,10 @@
 [package]
-name = "fast"
+name = "speed"
 version = "0.1.0"
 edition = "2021"
-description = "Internet download speed, live, the moment you hit enter"
+description = "Live download speed, upload speed and ping"
+license = "MIT"
+repository = "https://github.com/perkelelabs/speed"
 
 [dependencies]
 serde_json = "1"

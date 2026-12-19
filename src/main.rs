@@ -1,13 +1,12 @@
-//! `fast`: live download speed, the moment you hit enter.
+//! `speed`: live download speed, upload speed and ping.
 //!
-//! Cloudflare needs no discovery, so its streams start immediately and give the
-//! first reading. Netflix's CDN (the servers behind fast.com) is discovered in
-//! the background and joins the running measurement, so the result reflects the
-//! line rather than a single provider.
+//! Cloudflare and Hetzner download streams start immediately. Nearby Netflix
+//! servers are discovered in the background and join the running measurement.
 
 use std::io::{IsTerminal, Read, Write};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
-use std::sync::Arc;
+use std::net::{SocketAddr, TcpStream};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -15,7 +14,10 @@ use ureq::Agent;
 
 /// Cloudflare answers 403 to single requests of 100 MB and above.
 const CLOUDFLARE_URL: &str = "https://speed.cloudflare.com/__down?bytes=25000000";
-const CLOUDFLARE_STREAMS: usize = 8;
+const HETZNER_URL: &str = "https://hel1-speed.hetzner.com/100MB.bin";
+const DOWNLOAD_SOURCES: [(&str, usize); 2] = [(CLOUDFLARE_URL, 8), (HETZNER_URL, 2)];
+const UPLOAD_URL: &str = "https://speed.cloudflare.com/__up";
+const UPLOAD_STREAMS: usize = 4;
 const NETFLIX_STREAMS_PER_SERVER: usize = 2;
 const NETFLIX_SERVERS: usize = 5;
 
@@ -25,58 +27,48 @@ const SPARK_WIDTH: usize = 24;
 const MIN_SECS: f64 = 4.0;
 const MAX_SECS: f64 = 15.0;
 const NO_DATA_GIVE_UP_SECS: f64 = 5.0;
+const UNLOADED_WINDOW: usize = 15;
+const UNLOADED_MAX_PROBES: usize = 45;
+const UNLOADED_TIME_LIMIT: Duration = Duration::from_secs(6);
 
 const HELP: &str = "\
-fast: live download speed, the moment you hit enter
+speed: live download speed, upload speed and ping
 
-Usage: fast [-t SECONDS]
+Usage: speed [-t SECONDS]
 
-  -t SECONDS     Measure for exactly this long (default: until the speed
-                 settles, 4-15 s)
+  -t SECONDS     Measure each direction for this long (default: until its
+                 speed settles, 4-15 s)
   -h, --help     Show this help
   -V, --version  Show the version
 
-Downloads from Cloudflare and Netflix's CDN at full speed, so it uses real
-data: about 1 GB per 8 seconds on a gigabit line.
+Ping measures the TCP round-trip time to 1.1.1.1:443 during each phase
+and once more with the connection unloaded.
+Both phases transfer real data at full speed, about 1 GB per 8 seconds
+on a gigabit line.
 ";
 
-struct Source {
-    name: &'static str,
+#[derive(Default)]
+struct Transfer {
     bytes: AtomicU64,
-    errors: AtomicU64,
-    /// Last failing HTTP status, or 0 if the last failure was not an HTTP one.
-    last_status: AtomicU32,
-}
-
-impl Source {
-    fn new(name: &'static str) -> Arc<Self> {
-        Arc::new(Source {
-            name,
-            bytes: AtomicU64::new(0),
-            errors: AtomicU64::new(0),
-            last_status: AtomicU32::new(0),
-        })
-    }
-
-    fn fail(&self, status: u32) {
-        self.errors.fetch_add(1, Relaxed);
-        self.last_status.store(status, Relaxed);
-    }
+    stopped: AtomicBool,
+    ready: AtomicBool,
 }
 
 fn agent() -> Agent {
     Agent::config_builder()
         .timeout_connect(Some(Duration::from_secs(3)))
+        .timeout_send_body(Some(Duration::from_secs(5)))
+        .timeout_recv_body(Some(Duration::from_secs(5)))
         .timeout_recv_response(Some(Duration::from_secs(5)))
         .http_status_as_error(false)
-        .user_agent(concat!("fast/", env!("CARGO_PKG_VERSION")))
+        .user_agent(concat!("speed/", env!("CARGO_PKG_VERSION")))
         .build()
         .into()
 }
 
 /// Downloads `url` once, counting bytes as they arrive so that a partial
 /// download still contributes to the measurement.
-fn fetch_once(agent: &Agent, url: &str, source: &Source) -> Result<(), u32> {
+fn fetch_once(agent: &Agent, url: &str, transfer: &Transfer) -> Result<(), u32> {
     let response = agent.get(url).call().map_err(|_| 0u32)?;
     let status = response.status().as_u16();
     if status != 200 {
@@ -84,38 +76,62 @@ fn fetch_once(agent: &Agent, url: &str, source: &Source) -> Result<(), u32> {
     }
     let mut reader = response.into_body().into_reader();
     let mut buf = vec![0u8; 256 * 1024];
-    loop {
+    while !transfer.stopped.load(Relaxed) {
         match reader.read(&mut buf) {
             Ok(0) => return Ok(()),
             Ok(n) => {
-                source.bytes.fetch_add(n as u64, Relaxed);
+                transfer.bytes.fetch_add(n as u64, Relaxed);
             }
             Err(_) => return Err(0),
         }
     }
+    Ok(())
 }
 
-/// Downloads `url` repeatedly. Network errors back off and retry, but a server
-/// refusing the request (403, 429, ...) ends the stream: retrying within a run
-/// only prolongs the rate limit, and other streams carry the measurement.
-fn run_stream(url: &str, source: &Source) {
+/// Retry network errors with backoff. A refusal ends this stream.
+fn run_stream(transfer: &Transfer, mut request: impl FnMut(&Agent) -> Result<(), u32>) {
     let agent = agent();
     let mut failures: u32 = 0;
-    loop {
-        match fetch_once(&agent, url, source) {
+    while !transfer.stopped.load(Relaxed) {
+        match request(&agent) {
             Ok(()) => failures = 0,
             Err(0) => {
-                source.fail(0);
                 failures += 1;
-                thread::sleep(Duration::from_millis(500 * u64::from(failures.min(6))));
+                for _ in 0..(5 * failures.min(6)) {
+                    if transfer.stopped.load(Relaxed) {
+                        return;
+                    }
+                    thread::sleep(Duration::from_millis(100));
+                }
             }
-            Err(status) => return source.fail(status),
+            Err(_) => return,
         }
     }
 }
 
-fn spawn_stream(url: String, source: Arc<Source>) {
-    thread::spawn(move || run_stream(&url, &source));
+fn upload_stream(transfer: &Transfer) {
+    static BODY: [u8; 4 * 1024 * 1024] = [0; 4 * 1024 * 1024];
+    let mut size = 16 * 1024;
+    run_stream(transfer, |agent| {
+        let start = Instant::now();
+        let response = agent
+            .post(UPLOAD_URL)
+            .send(&BODY[..size])
+            .map_err(|_| 0u32)?;
+        if !response.status().is_success() {
+            return Err(response.status().as_u16().into());
+        }
+        transfer.bytes.fetch_add(size as u64, Relaxed);
+        // Grow short requests to fill fast links. Keep acknowledgements
+        // frequent enough to update the speed on slower links.
+        let elapsed = start.elapsed();
+        if elapsed < Duration::from_millis(400) {
+            size = (size * 2).min(BODY.len());
+        } else if elapsed > Duration::from_millis(800) {
+            size = (size / 2).max(1024);
+        }
+        Ok(())
+    });
 }
 
 fn get_text(agent: &Agent, url: &str) -> Result<String, u32> {
@@ -216,17 +232,88 @@ fn format_speed(bits_per_sec: f64) -> String {
     }
 }
 
-fn format_bytes(bytes: u64) -> String {
-    let mb = bytes as f64 / 1e6;
-    if mb >= 1000.0 {
-        format!("{:.1} GB", mb / 1000.0)
-    } else {
-        format!("{mb:.0} MB")
+fn ping_once() -> Option<Duration> {
+    let address = SocketAddr::from(([1, 1, 1, 1], 443));
+    let start = Instant::now();
+    let _stream = TcpStream::connect_timeout(&address, Duration::from_secs(1)).ok()?;
+    Some(start.elapsed())
+}
+
+fn measure_unloaded_ping() -> bool {
+    let live = std::io::stdout().is_terminal();
+    let mut out = std::io::stdout();
+    if live {
+        let _ = write!(out, "  Unloaded ping …");
+        let _ = out.flush();
     }
+    let start = Instant::now();
+    let mut samples = Vec::with_capacity(UNLOADED_MAX_PROBES);
+    let mut estimate = None;
+    for _ in 0..UNLOADED_MAX_PROBES {
+        if let Some(rtt) = ping_once() {
+            samples.push(rtt);
+            let recent = &samples[samples.len().saturating_sub(UNLOADED_WINDOW)..];
+            let (median, settled) = ping_window(recent);
+            estimate = median;
+            if live {
+                let _ = write!(
+                    out,
+                    "\r\x1b[K  Unloaded {}",
+                    format_ping(estimate, &samples)
+                );
+                let _ = out.flush();
+            }
+            if settled {
+                break;
+            }
+        }
+        if start.elapsed() >= UNLOADED_TIME_LIMIT {
+            break;
+        }
+    }
+    if live {
+        let _ = write!(out, "\r\x1b[K");
+    }
+    let _ = writeln!(out, "  Unloaded {}", format_ping(estimate, &samples));
+    estimate.is_some()
+}
+
+fn ping_window(recent: &[Duration]) -> (Option<Duration>, bool) {
+    let mut sorted = recent.to_vec();
+    let median = median_ping(&mut sorted);
+    let settled = median.is_some_and(|rtt| {
+        sorted.len() == UNLOADED_WINDOW
+            && sorted[UNLOADED_WINDOW - 1] - sorted[0] <= Duration::from_millis(1).max(rtt / 10)
+    });
+    (median, settled)
+}
+
+fn median_ping(samples: &mut [Duration]) -> Option<Duration> {
+    if samples.is_empty() {
+        return None;
+    }
+    samples.sort_unstable();
+    let upper = samples.len() / 2;
+    let lower = (samples.len() - 1) / 2;
+    Some((samples[lower] + samples[upper]) / 2)
+}
+
+fn format_ping(rtt: Option<Duration>, history: &[Duration]) -> String {
+    let mut text = match rtt {
+        Some(rtt) => format!("ping {:.1} ms", rtt.as_secs_f64() * 1000.0),
+        None => "ping —".into(),
+    };
+    if !history.is_empty() {
+        let values: Vec<_> = history.iter().map(Duration::as_secs_f64).collect();
+        text.push(' ');
+        text.push_str(&sparkline(&values));
+    }
+    text
 }
 
 fn sparkline(values: &[f64]) -> String {
     const BARS: [char; 8] = ['▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
+    let values = &values[values.len().saturating_sub(SPARK_WIDTH)..];
     let max = values.iter().copied().fold(0.0, f64::max);
     values
         .iter()
@@ -242,7 +329,9 @@ fn parse_args(args: &[String]) -> Result<Option<f64>, String> {
         [] => Ok(None),
         [flag, secs] if flag == "-t" => match secs.parse::<f64>() {
             Ok(s) if s > 0.0 && s.is_finite() => Ok(Some(s)),
-            _ => Err(format!("-t needs a positive number of seconds, got '{secs}'")),
+            _ => Err(format!(
+                "-t needs a positive number of seconds, got '{secs}'"
+            )),
         },
         [flag] if flag == "-t" => Err("-t needs a number of seconds".into()),
         [other, ..] => Err(format!("unknown argument '{other}'")),
@@ -253,49 +342,83 @@ fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
         Some("-h" | "--help") => return print!("{HELP}"),
-        Some("-V" | "--version") => return println!("fast {}", env!("CARGO_PKG_VERSION")),
+        Some("-V" | "--version") => return println!("speed {}", env!("CARGO_PKG_VERSION")),
         _ => {}
     }
     let fixed_secs = match parse_args(&args) {
         Ok(secs) => secs,
         Err(message) => {
-            eprintln!("fast: {message}\nTry 'fast --help'.");
+            eprintln!("speed: {message}\nTry 'speed --help'.");
             std::process::exit(2);
         }
     };
 
-    let start = Instant::now();
-    let cloudflare = Source::new("Cloudflare");
-    let netflix = Source::new("Netflix");
-    let discovery_done = Arc::new(AtomicBool::new(false));
-    for _ in 0..CLOUDFLARE_STREAMS {
-        spawn_stream(CLOUDFLARE_URL.to_owned(), cloudflare.clone());
-    }
-    {
-        let netflix = netflix.clone();
-        let discovery_done = discovery_done.clone();
-        thread::spawn(move || {
-            match discover_netflix() {
-                Ok(urls) => {
-                    for url in urls {
-                        for _ in 0..NETFLIX_STREAMS_PER_SERVER {
-                            spawn_stream(url.clone(), netflix.clone());
-                        }
+    let mut success = true;
+    for down in [true, false] {
+        let transfer = &Transfer::default();
+        success &= thread::scope(|scope| {
+            let label = if down {
+                for (url, streams) in DOWNLOAD_SOURCES {
+                    for _ in 0..streams {
+                        scope.spawn(move || {
+                            run_stream(transfer, |agent| fetch_once(agent, url, transfer))
+                        });
                     }
                 }
-                Err(status) => netflix.fail(status),
-            }
-            discovery_done.store(true, Relaxed);
+                scope.spawn(move || {
+                    for url in discover_netflix().unwrap_or_default() {
+                        for _ in 0..NETFLIX_STREAMS_PER_SERVER {
+                            let url = url.clone();
+                            scope.spawn(move || {
+                                run_stream(transfer, |agent| fetch_once(agent, &url, transfer))
+                            });
+                        }
+                    }
+                    transfer.ready.store(true, Relaxed);
+                });
+                "↓ Down"
+            } else {
+                for _ in 0..UPLOAD_STREAMS {
+                    scope.spawn(|| upload_stream(transfer));
+                }
+                transfer.ready.store(true, Relaxed);
+                "↑ Up"
+            };
+            let (sender, updates) = mpsc::channel();
+            let probe = scope.spawn(move || {
+                while !transfer.stopped.load(Relaxed) {
+                    if sender.send(ping_once()).is_err() {
+                        break;
+                    }
+                    thread::park_timeout(Duration::from_secs(1));
+                }
+            });
+            let measured = measure(label, transfer, fixed_secs, updates);
+            transfer.stopped.store(true, Relaxed);
+            probe.thread().unpark();
+            measured
         });
     }
+    let ping_ok = measure_unloaded_ping();
+    if !success || !ping_ok {
+        std::process::exit(1);
+    }
+}
 
-    let sources = [cloudflare, netflix];
-    let total = || sources.iter().map(|s| s.bytes.load(Relaxed)).sum::<u64>();
+fn measure(
+    label: &str,
+    transfer: &Transfer,
+    fixed_secs: Option<f64>,
+    ping_updates: mpsc::Receiver<Option<Duration>>,
+) -> bool {
+    let start = Instant::now();
+    let mut ping_history = Vec::new();
+    let mut ping = format_ping(None, &ping_history);
     let live = std::io::stdout().is_terminal();
     let color = std::env::var_os("NO_COLOR").is_none();
     let mut out = std::io::stdout();
 
-    let mut samples: Vec<Sample> = Vec::new();
+    let mut samples: Vec<Sample> = vec![(0.0, 0)];
     let mut spark: Vec<f64> = Vec::new();
     let mut peak: f64 = 0.0;
     let mut ticks: u32 = 0;
@@ -304,32 +427,40 @@ fn main() {
     loop {
         thread::sleep(TICK);
         ticks += 1;
+        for update in ping_updates.try_iter() {
+            if let Some(rtt) = update {
+                if ping_history.len() == SPARK_WIDTH {
+                    ping_history.remove(0);
+                }
+                ping_history.push(rtt);
+            }
+            ping = format_ping(update, &ping_history);
+        }
         let now = start.elapsed().as_secs_f64();
-        let bytes = total();
+        let bytes = transfer.bytes.load(Relaxed);
 
         if bytes == 0 {
-            if now > NO_DATA_GIVE_UP_SECS {
+            if now
+                >= fixed_secs
+                    .unwrap_or(NO_DATA_GIVE_UP_SECS)
+                    .min(NO_DATA_GIVE_UP_SECS)
+            {
                 if live {
                     let _ = write!(out, "\r\x1b[K");
-                    let _ = out.flush();
                 }
-                eprintln!("fast: no data received in {NO_DATA_GIVE_UP_SECS:.0} s, check your connection");
-                print_warnings(&sources);
-                std::process::exit(1);
+                let _ = writeln!(out, "  {label}  unavailable · {}", ping);
+                return false;
             }
             if live {
-                let _ = write!(out, "\r\x1b[K  connecting...");
+                let _ = write!(out, "\r\x1b[K  {label}  connecting...  {}", ping);
                 let _ = out.flush();
             }
             continue;
         }
 
         samples.push((now, bytes));
-        if !discovery_done.load(Relaxed) {
+        if !transfer.ready.load(Relaxed) {
             settle_from = samples.len() - 1;
-        }
-        if samples.len() < 2 {
-            continue;
         }
         let measured = now - samples[0].0;
         let current = recent_rate(&samples, 1.0);
@@ -337,19 +468,22 @@ fn main() {
         if measured >= 1.0 {
             peak = peak.max(current);
         }
-        if ticks.is_multiple_of(SPARK_EVERY_TICKS) {
+        if spark.is_empty() || ticks.is_multiple_of(SPARK_EVERY_TICKS) {
             spark.push(recent_rate(&samples, 0.5));
         }
 
         if live {
-            let tail = &spark[spark.len().saturating_sub(SPARK_WIDTH)..];
-            let (bold, reset) = if color { ("\x1b[1m", "\x1b[0m") } else { ("", "") };
+            let (bold, reset) = if color {
+                ("\x1b[1m", "\x1b[0m")
+            } else {
+                ("", "")
+            };
             let _ = write!(
                 out,
-                "\r\x1b[K  {bold}{:>10}{reset}  {}  {}",
+                "\r\x1b[K  {label}  {bold}{:>10}{reset}  {}  {}",
                 format_speed(current),
-                sparkline(tail),
-                format_bytes(bytes),
+                sparkline(&spark),
+                ping,
             );
             let _ = out.flush();
         }
@@ -363,55 +497,25 @@ fn main() {
         }
     }
 
-    let (&(end, bytes), first) = (samples.last().unwrap(), samples[0].0);
-    // Skips the ramp-up, unless the run was too short to have anything else.
-    let result = recent_rate(&samples, 3.0_f64.min((end - first) * 0.75));
+    let end = samples.last().unwrap().0;
+    let result = recent_rate(&samples, end.min(3.0));
     if live {
         let _ = write!(out, "\r\x1b[K");
     }
-    let (bold, reset) = if live && color { ("\x1b[1m", "\x1b[0m") } else { ("", "") };
+    let (bold, reset) = if live && color {
+        ("\x1b[1m", "\x1b[0m")
+    } else {
+        ("", "")
+    };
     let _ = writeln!(
         out,
-        "  {bold}{}{reset}  peak {} · {} in {:.1} s",
+        "  {label}  {bold}{:>10}{reset}  {}  peak {} · {}",
         format_speed(result),
+        sparkline(&spark),
         format_speed(peak.max(result)),
-        format_bytes(bytes),
-        end,
+        ping,
     );
-    let shares: Vec<String> = sources
-        .iter()
-        .map(|s| {
-            let share = s.bytes.load(Relaxed) as f64 / bytes as f64 * 100.0;
-            format!("{} {share:.0}%", s.name)
-        })
-        .collect();
-    let _ = writeln!(out, "  {}", shares.join(" · "));
-    let _ = out.flush();
-    print_warnings(&sources);
-    // Streams are still downloading; exiting is what stops them.
-    std::process::exit(0);
-}
-
-/// Failed requests are always reported. The result is only suspect if no source
-/// delivered cleanly, since one clean source can still saturate the line.
-fn print_warnings(sources: &[Arc<Source>]) {
-    let clean_source = sources
-        .iter()
-        .any(|s| s.errors.load(Relaxed) == 0 && s.bytes.load(Relaxed) > 0);
-    let note = if clean_source { "" } else { "; speed may read low" };
-    for source in sources {
-        let errors = source.errors.load(Relaxed);
-        if errors > 0 {
-            let reason = match source.last_status.load(Relaxed) {
-                0 => "network error".to_owned(),
-                status => format!("HTTP {status}"),
-            };
-            eprintln!(
-                "  ! {}: {errors} failed request(s), last: {reason}{note}",
-                source.name
-            );
-        }
-    }
+    true
 }
 
 #[cfg(test)]
@@ -443,26 +547,29 @@ mod tests {
         // ureq caps some body reads at 10 MB; real chunks are 25 MB.
         let body = 12 * 1024 * 1024;
         let url = serve("HTTP/1.1 200 OK", body);
-        let source = Source::new("test");
-        assert_eq!(fetch_once(&agent(), &url, &source), Ok(()));
-        assert_eq!(source.bytes.load(Relaxed), body as u64);
+        let transfer = Transfer::default();
+        assert_eq!(fetch_once(&agent(), &url, &transfer), Ok(()));
+        assert_eq!(transfer.bytes.load(Relaxed), body as u64);
     }
 
     #[test]
     fn rate_limit_response_is_a_failure_and_its_body_is_not_counted() {
         let url = serve("HTTP/1.1 429 Too Many Requests", 100);
-        let source = Source::new("test");
-        assert_eq!(fetch_once(&agent(), &url, &source), Err(429));
-        assert_eq!(source.bytes.load(Relaxed), 0);
+        let transfer = Transfer::default();
+        assert_eq!(fetch_once(&agent(), &url, &transfer), Err(429));
+        assert_eq!(transfer.bytes.load(Relaxed), 0);
     }
 
     #[test]
     fn stream_stops_when_the_server_refuses_it() {
         let url = serve("HTTP/1.1 429 Too Many Requests", 0);
-        let source = Source::new("test");
-        run_stream(&url, &source); // Would hang here if it kept retrying.
-        assert_eq!(source.errors.load(Relaxed), 1);
-        assert_eq!(source.last_status.load(Relaxed), 429);
+        let transfer = Transfer::default();
+        let mut requests = 0;
+        run_stream(&transfer, |agent| {
+            requests += 1;
+            assert_eq!(requests, 1);
+            fetch_once(agent, &url, &transfer)
+        });
     }
 
     #[test]
@@ -476,10 +583,10 @@ mod tests {
             let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 1000\r\n\r\n");
             let _ = stream.write_all(&[0u8; 400]);
         });
-        let source = Source::new("test");
+        let transfer = Transfer::default();
         let url = format!("http://127.0.0.1:{port}/");
-        assert_eq!(fetch_once(&agent(), &url, &source), Err(0));
-        assert_eq!(source.bytes.load(Relaxed), 400);
+        assert_eq!(fetch_once(&agent(), &url, &transfer), Err(0));
+        assert_eq!(transfer.bytes.load(Relaxed), 400);
     }
 
     #[test]
@@ -521,7 +628,10 @@ mod tests {
     fn settles_only_when_steady_for_long_enough() {
         assert!(has_settled(&samples(5.0, |_| 300.0)));
         assert!(!has_settled(&samples(3.0, |_| 300.0)), "too short");
-        assert!(!has_settled(&samples(5.0, |t| 100.0 + t * 100.0)), "ramping");
+        assert!(
+            !has_settled(&samples(5.0, |t| 100.0 + t * 100.0)),
+            "ramping"
+        );
         assert!(!has_settled(&samples(5.0, |_| 0.0)), "stalled");
     }
 
@@ -530,8 +640,35 @@ mod tests {
         assert_eq!(format_speed(4_230_000.0), "4.2 Mbps");
         assert_eq!(format_speed(842_000_000.0), "842 Mbps");
         assert_eq!(format_speed(1_240_000_000.0), "1.24 Gbps");
-        assert_eq!(format_bytes(420_000_000), "420 MB");
-        assert_eq!(format_bytes(1_230_000_000), "1.2 GB");
+        assert_eq!(
+            format_ping(
+                Some(Duration::from_micros(4200)),
+                &[Duration::from_micros(4200)]
+            ),
+            "ping 4.2 ms █"
+        );
+        assert_eq!(format_ping(None, &[]), "ping —");
+    }
+
+    #[test]
+    fn unloaded_ping_uses_the_middle_of_available_readings() {
+        let mut samples = [80, 10, 50, 30, 20].map(Duration::from_millis);
+        assert_eq!(median_ping(&mut samples), Some(Duration::from_millis(30)));
+        assert_eq!(
+            median_ping(&mut samples[..4]),
+            Some(Duration::from_millis(25))
+        );
+        assert_eq!(median_ping(&mut []), None);
+    }
+
+    #[test]
+    fn unloaded_ping_keeps_sampling_while_latency_drops() {
+        let draining =
+            std::array::from_fn::<_, UNLOADED_WINDOW, _>(|i| Duration::from_millis(40 - i as u64));
+        let stable = [Duration::from_millis(10); UNLOADED_WINDOW];
+        assert!(!ping_window(&draining).1);
+        assert!(!ping_window(&stable[..UNLOADED_WINDOW - 1]).1);
+        assert!(ping_window(&stable).1);
     }
 
     #[test]
